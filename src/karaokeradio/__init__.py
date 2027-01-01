@@ -7,10 +7,17 @@
 Run:   uv run teletekst.py --port 8000
 Open:  http://<this-machine-ip>:8000   (on the TV's browser, or cast/fullscreen it)
 
-The script serves one HTML page (40x24 teletext grid) plus a JSON endpoint
-(/api/now). Lyrics come from LRCLIB and are split into teletext "subpages".
-You flip through the subpages yourself: arrow keys, or click/tap the left or right
-half of the screen, or the coloured buttons on the bottom row.
+The script serves one HTML page (40x24 teletext grid) plus JSON endpoints:
+  /api/now                         what is playing on NPO Radio 2 + lyrics
+  /api/lyrics?artist=..&song=..    lyrics for any song (lookup mode)
+
+Lyrics come from LRCLIB and are split into teletext "subpages". You flip through
+them yourself: arrow keys, click/tap the left or right half of the screen, or the
+coloured buttons on the bottom row.
+
+Lookup mode: press S (or click the cyan ZOEKEN button), type artist and song, Enter.
+The radio is then ignored until you press R / Esc / the RADIO 2 button. You can also open
+http://<ip>:8000/?artiest=Queen&nummer=Bohemian+Rhapsody directly.
 """
 import argparse
 import json
@@ -20,6 +27,7 @@ import threading
 import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
 import requests
@@ -31,6 +39,7 @@ TZ = ZoneInfo("Europe/Amsterdam")  # "from"/"until" look like local time
 
 WRAP = 38        # characters per lyric line (grid is 40 wide, 1 col margin)
 PAGE_LINES = 12  # lyric lines per subpage
+MAX_FIELD = 100  # max length of artist / song in a lookup
 
 
 # --------------------------------------------------------------------------
@@ -90,30 +99,36 @@ def clean_title(title: str) -> str:
     return re.sub(r"[\(\)\[\]]", "", title).strip()
 
 
-def get_lyrics(artist: str, title: str) -> str | None:
-    for name in dict.fromkeys([title, clean_title(title)]):
-        r = requests.get(
-            f"{LRCLIB}/get",
-            params={"artist_name": artist, "track_name": name},
-            headers=HEADERS,
-            timeout=15,
-        )
-        if r.status_code == 200:
-            data = r.json()
-            if data.get("plainLyrics"):
-                return data["plainLyrics"]
-            if data.get("instrumental"):
-                return "(instrumental)"
-    r = requests.get(
-        f"{LRCLIB}/search",
-        params={"artist_name": artist, "track_name": clean_title(title)},
-        headers=HEADERS,
-        timeout=15,
-    )
+def lookup_lyrics(artist: str, title: str) -> dict | None:
+    """Find lyrics on LRCLIB. Returns {text, instrumental, artist, song} (artist/song as
+    LRCLIB knows them) or None. The artist is optional; the title is required."""
+    artist, title = artist.strip(), title.strip()
+
+    def result(data: dict) -> dict:
+        return {
+            "text": data.get("plainLyrics"),
+            "instrumental": bool(data.get("instrumental")) and not data.get("plainLyrics"),
+            "artist": data.get("artistName") or artist,
+            "song": data.get("trackName") or title,
+        }
+
+    if artist:  # exact match first (needs an artist)
+        for name in dict.fromkeys([title, clean_title(title)]):
+            r = requests.get(f"{LRCLIB}/get", params={"artist_name": artist, "track_name": name},
+                             headers=HEADERS, timeout=15)
+            if r.status_code == 200:
+                data = r.json()
+                if data.get("plainLyrics") or data.get("instrumental"):
+                    return result(data)
+
+    params = {"track_name": clean_title(title) or title}
+    if artist:
+        params["artist_name"] = artist
+    r = requests.get(f"{LRCLIB}/search", params=params, headers=HEADERS, timeout=15)
     if r.status_code == 200:
         for hit in r.json():
             if hit.get("plainLyrics"):
-                return hit["plainLyrics"]
+                return result(hit)
     return None
 
 
@@ -145,13 +160,15 @@ _lyrics_lock = threading.Lock()
 
 def _load_lyrics(key: str, artist: str, song: str) -> None:
     try:
-        text = get_lyrics(artist, song)
-        if text is None:
+        res = lookup_lyrics(artist, song)
+        if res is None:
             entry = {"status": "none", "pages": []}
-        elif text.strip() == "(instrumental)":
-            entry = {"status": "instrumental", "pages": []}
         else:
-            entry = {"status": "ok", "pages": paginate(text)}
+            match = {"artist": res["artist"], "song": res["song"]}
+            if res["instrumental"]:
+                entry = {"status": "instrumental", "pages": [], "match": match}
+            else:
+                entry = {"status": "ok", "pages": paginate(res["text"]), "match": match}
     except requests.RequestException as e:
         print(f"Lyrics lookup failed: {e}")
         entry = {"status": "error", "pages": [], "at": time.time()}
@@ -160,18 +177,22 @@ def _load_lyrics(key: str, artist: str, song: str) -> None:
 
 
 def lyrics_for(track: dict) -> dict:
-    key = track.get("id") or f"{track.get('artist')}|{track.get('song')}"
+    artist, song = track.get("artist", ""), track.get("song", "")
+    key = track.get("id") or f"{artist.strip().lower()}|{song.strip().lower()}"
     with _lyrics_lock:
         entry = _lyrics.get(key)
         stale_error = entry and entry["status"] == "error" and time.time() - entry["at"] > 60
         if entry is None or stale_error:
             entry = _lyrics[key] = {"status": "loading", "pages": []}
-            threading.Thread(
-                target=_load_lyrics,
-                args=(key, track.get("artist", ""), track.get("song", "")),
-                daemon=True,
-            ).start()
+            if len(_lyrics) > 300:  # lookups are free-form, so keep the cache bounded
+                for old in list(_lyrics)[:100]:
+                    _lyrics.pop(old, None)
+            threading.Thread(target=_load_lyrics, args=(key, artist, song), daemon=True).start()
         return entry
+
+
+def lyrics_payload(entry: dict) -> dict:
+    return {"status": entry["status"], "pages": entry["pages"], "match": entry.get("match")}
 
 
 # --------------------------------------------------------------------------
@@ -187,7 +208,6 @@ def now_state() -> dict:
     now = datetime.now(TZ)
     duration = (end - start).total_seconds() if start and end else 0
     elapsed = (now - start).total_seconds() if start else 0
-    ly = lyrics_for(current)
 
     return {
         "artist": current.get("artist", ""),
@@ -200,7 +220,7 @@ def now_state() -> dict:
             {"artist": next_.get("artist", ""), "song": next_.get("song", ""), "from": next_.get("from", "")}
             if next_ else None
         ),
-        "lyrics": {"status": ly["status"], "pages": ly["pages"]},
+        "lyrics": lyrics_payload(lyrics_for(current)),
     }
 
 
@@ -226,6 +246,9 @@ HTML = r"""<!doctype html>
     color: #fff;
     background: #000;
   }
+  /* real text input, invisible: gives us soft keyboards, paste and IME for free */
+  #kb { position: fixed; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; border: 0; padding: 0;
+        font-size: 16px; pointer-events: none; }
   .row { height: 1.25em; width: 40ch; overflow: hidden; }
   .row.dh { height: 2.5em; }
   .row.dh > span { display: inline-block; transform: scaleY(2); transform-origin: 0 0; }
@@ -237,9 +260,11 @@ HTML = r"""<!doctype html>
 </head>
 <body>
 <div id="screen"></div>
+<input id="kb" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="Invoer" tabindex="-1">
 <script>
-const COLS = 40, LYRIC_ROWS = 12;
+const COLS = 40, LYRIC_ROWS = 12, FIELD_MAX = 80;
 const screenEl = document.getElementById('screen');
+const kb = document.getElementById('kb');
 const esc = s => String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 const clip = (s, n) => { s = String(s); return s.length > n ? s.slice(0, n - 1) + '\u2026' : s; };
 const span = (t, fg, bg) => `<span class="f-${fg} b-${bg || 'k'}">${esc(t)}</span>`;
@@ -254,71 +279,127 @@ function row(parts, fillBg = 'k') {
 const line = (parts, fillBg) => `<div class="row">${row(parts, fillBg)}</div>`;
 const dline = (parts) => `<div class="row dh"><span>${row(parts)}</span></div>`;
 const blank = () => line([]);
+const norm = s => String(s || '').trim().toLowerCase();
 
 const nlDate = new Intl.DateTimeFormat('nl-NL', { timeZone: 'Europe/Amsterdam', weekday: 'short', day: 'numeric', month: 'short' });
 const nlTime = new Intl.DateTimeFormat('nl-NL', { timeZone: 'Europe/Amsterdam', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 
-function header() {
+// ---- state ----------------------------------------------------------------
+let mode = 'radio';                 // 'radio' | 'lookup' | 'form'
+let prevMode = 'radio';             // where Esc in the form goes back to
+let data = { error: 'Laden...' }, tFetch = performance.now();   // what the radio says
+let lookup = null;                  // { artist, song, lyrics } while in lookup mode
+let lastQuery = { artist: '', song: '' };
+let lyricPage = 0, songKey = null;  // lyrics subpage is chosen by the viewer, never automatically
+const form = { artist: '', song: '', field: 0 };   // field 0 = artist, 1 = song
+
+// ---- drawing --------------------------------------------------------------
+function header(pageNo, title) {
   const d = new Date();
   const right = nlDate.format(d).replace(/\./g, '').toLowerCase() + ' ' + nlTime.format(d);
-  const left = 'P101 RADIO 2 TEKST';
-  return line([[left.slice(0, 5), 'w'], [left.slice(5), 'y'],
+  const left = 'P' + pageNo + ' ' + title;
+  return line([[left.slice(0, 4), 'w'], [left.slice(4), 'y'],
                [' '.repeat(Math.max(1, COLS - left.length - right.length)), 'w'], [right, 'c']]);
 }
 
-function render(d, tFetch) {
-  const out = [header()];
+const cell = (t, fg, bg) => [t.padStart(Math.floor((10 + t.length) / 2)).padEnd(10), fg, bg];
+function bottomButtons() {   // [label, fg, bg, action]
+  if (mode === 'form') return [['ANNULEER', 'w', 'r', 'cancel'], ['', 'w', 'k', null], ['', 'w', 'k', null], ['ZOEKEN', 'k', 'c', 'submit']];
+  return [['< VORIGE', 'w', 'r', 'prev'], ['VOLGENDE >', 'k', 'g', 'next'], ['EERSTE', 'k', 'y', 'first'],
+          mode === 'lookup' ? ['RADIO 2', 'k', 'c', 'radio'] : ['ZOEKEN', 'k', 'c', 'search']];
+}
+const bottomRow = () => line(bottomButtons().map(([t, fg, bg]) => cell(t, fg, bg)));
 
-  if (d.error) {
-    out.push(line([[' ' + d.error, 'r']]));
-    while (out.length < 24) out.push(blank());
-    paint(out); return;
-  }
-
-  const el = d.elapsed + (performance.now() - tFetch) / 1000;
-  const prog = d.duration > 0 ? Math.min(1, Math.max(0, el / d.duration)) : 0;
-  const t0 = (d.from || '').slice(11, 16), t1 = (d.until || '').slice(11, 16);
-
-  // blue title bar
-  const l = ' NU OP RADIO 2', r = t1 ? 'tot ' + t1 + ' ' : '';
-  out.push(line([[l + ' '.repeat(Math.max(1, COLS - l.length - r.length)) + r, 'w']], 'b'));
-  out.push(blank());
-
-  // artist + title, double height
-  out.push(dline([[' ' + clip(d.artist, COLS - 1), 'c']]));
-  out.push(dline([[' ' + clip(d.song, COLS - 1), 'y']]));
-
-  // progress bar
-  const barW = COLS - 14, filled = Math.round(prog * barW);
-  out.push(line([[' ' + t0 + ' ', 'w'], ['\u2588'.repeat(filled), 'g'], ['\u2591'.repeat(barW - filled), 'w'], [' ' + t1, 'w']]));
-  out.push(blank());
-
-  // lyrics
-  const ly = d.lyrics || { status: 'none', pages: [] };
+function lyricRows(ly) {   // 'Songtekst' header + LYRIC_ROWS rows; picks the page the viewer chose
   let lines = [], indicator = '';
-  if (ly.status === 'ok' && ly.pages.length) {
+  if (ly && ly.status === 'ok' && ly.pages.length) {
     const n = ly.pages.length;
     lyricPage = Math.min(Math.max(lyricPage, 0), n - 1);
     lines = ly.pages[lyricPage];
     if (n > 1) indicator = (lyricPage > 0 ? '<' : ' ') + ' ' + (lyricPage + 1) + '/' + n + ' ' + (lyricPage < n - 1 ? '>' : ' ') + ' ';
-  } else if (ly.status === 'loading') lines = ['Songtekst laden...'];
+  } else if (!ly || ly.status === 'loading') lines = ['Songtekst laden...'];
   else if (ly.status === 'instrumental') lines = ['(instrumentaal)'];
   else if (ly.status === 'error') lines = ['Songtekst tijdelijk niet beschikbaar.'];
   else lines = ['Geen songtekst gevonden.'];
 
   const lh = ' Songtekst';
-  out.push(line([[lh, 'g'], [' '.repeat(Math.max(1, COLS - lh.length - indicator.length)), 'w'], [indicator, 'y']]));
+  const out = [line([[lh, 'g'], [' '.repeat(Math.max(1, COLS - lh.length - indicator.length)), 'w'], [indicator, 'y']])];
   for (let i = 0; i < LYRIC_ROWS; i++) out.push(line([[lines[i] !== undefined ? ' ' + lines[i] : '', 'w']]));
+  return out;
+}
 
-  // next song
+function radioRows(d, tFetch) {
+  const out = [header('101', 'RADIO 2 TEKST')];
+  if (d.error) {
+    out.push(line([[' ' + d.error, 'r']]));
+    while (out.length < 23) out.push(blank());
+    out.push(bottomRow());
+    return out;
+  }
+  const el = d.elapsed + (performance.now() - tFetch) / 1000;
+  const prog = d.duration > 0 ? Math.min(1, Math.max(0, el / d.duration)) : 0;
+  const t0 = (d.from || '').slice(11, 16), t1 = (d.until || '').slice(11, 16);
+
+  const l = ' NU OP RADIO 2', r = t1 ? 'tot ' + t1 + ' ' : '';
+  out.push(line([[l + ' '.repeat(Math.max(1, COLS - l.length - r.length)) + r, 'w']], 'b'));
+  out.push(blank());
+  out.push(dline([[' ' + clip(d.artist, COLS - 1), 'c']]));
+  out.push(dline([[' ' + clip(d.song, COLS - 1), 'y']]));
+
+  const barW = COLS - 14, filled = Math.round(prog * barW);
+  out.push(line([[' ' + t0 + ' ', 'w'], ['\u2588'.repeat(filled), 'g'], ['\u2591'.repeat(barW - filled), 'w'], [' ' + t1, 'w']]));
+  out.push(blank());
+  out.push(...lyricRows(d.lyrics));
+
   if (d.next) out.push(line([[' Straks ', 'c'], [clip(d.next.artist + ' - ' + d.next.song, COLS - 8), 'w']]));
   else out.push(line([[' Straks: nog niet bekend', 'c']]));
+  out.push(bottomRow());
+  return out;
+}
 
-  // decorative fastext bar
-  const cell = (t, fg, bg) => [t.padStart(Math.floor((10 + t.length) / 2)).padEnd(10), fg, bg];
-  out.push(line([cell('< VORIGE', 'w', 'r'), cell('VOLGENDE >', 'k', 'g'), cell('EERSTE', 'k', 'y'), cell('LAATSTE', 'k', 'c')]));
+function lookupRows() {
+  const L = lookup, ly = L.lyrics, m = ly && ly.match;
+  const out = [header('102', 'ZOEK SONGTEKST')];
+  out.push(line([[' SONGTEKST ZOEKEN', 'w']], 'b'));
+  out.push(blank());
+  out.push(dline([[' ' + clip((m ? m.artist : L.artist) || '-', COLS - 1), 'c']]));
+  out.push(dline([[' ' + clip(m ? m.song : L.song, COLS - 1), 'y']]));
+  const same = m && norm(m.artist) === norm(L.artist) && norm(m.song) === norm(L.song);
+  out.push(m && !same
+    ? line([[' Gezocht: ' + clip(L.artist ? L.artist + ' - ' + L.song : L.song, COLS - 10), 'w']])
+    : blank());
+  out.push(blank());
+  out.push(...lyricRows(ly));
+  out.push(line([[' S = nieuw zoeken   R = terug naar radio', 'c']]));
+  out.push(bottomRow());
+  return out;
+}
 
-  paint(out);
+function inputRow(f) {
+  const active = form.field === f;
+  const text = f ? form.song : form.artist;
+  const shown = (text.length > 34 ? text.slice(-34) : text) + (active ? '\u2588' : '');
+  return line([[' ', 'w'], [' ' + shown.padEnd(36), active ? 'y' : 'w', 'b']]);
+}
+
+function formRows() {
+  const out = [header('103', 'ZOEKEN')];
+  out.push(line([[' SONGTEKST ZOEKEN', 'w']], 'b'));
+  out.push(blank());
+  out.push(line([[' Artiest (mag leeg blijven)', 'c']]));
+  out.push(inputRow(0));
+  out.push(blank());
+  out.push(line([[' Nummer', 'c']]));
+  out.push(inputRow(1));
+  out.push(blank());
+  out.push(line([[' Tab of pijltjes: ander veld', 'g']]));
+  out.push(line([[' Enter: volgende / zoeken', 'g']]));
+  out.push(line([[' Esc: annuleren', 'g']]));
+  out.push(blank());
+  out.push(line([[' De radio wordt dan losgelaten.', 'w']]));
+  while (out.length < 23) out.push(blank());
+  out.push(bottomRow());
+  return out;
 }
 
 let fitted = false;
@@ -333,14 +414,19 @@ function paint(rows) {
   screenEl.innerHTML = rows.join('');
   if (!fitted) { fit(); fitted = true; }
 }
+function render() {
+  if (mode === 'form') paint(formRows());
+  else if (mode === 'lookup' && lookup) paint(lookupRows());
+  else paint(radioRows(data, tFetch));
+}
 
-let data = { error: 'Laden...' }, tFetch = performance.now();
-let lyricPage = 0, songKey = null;   // lyrics subpage is chosen by the viewer, never automatically
+// ---- radio polling ----------------------------------------------------------
 async function poll() {
+  if (mode !== 'radio') return;            // radio is let go while looking something up
   try {
     const res = await fetch('/api/now', { cache: 'no-store' });
     data = await res.json();
-    if (!data.error) {
+    if (!data.error && mode === 'radio') {
       const key = data.artist + '|' + data.song;
       if (key !== songKey) { songKey = key; lyricPage = 0; }   // new song: back to page 1
     }
@@ -348,33 +434,103 @@ async function poll() {
     data = { error: 'Geen verbinding met de server' };
   }
   tFetch = performance.now();
-  render(data, tFetch);   // show new data straight away, not only on the next clock tick
+  if (mode === 'radio') render();
 }
-poll();
-setInterval(poll, 3000);
-setInterval(() => render(data, tFetch), 1000);  // clock + progress bar
-render(data, tFetch);
-addEventListener('resize', fit);
 
-// ---- navigation: arrow keys, click/tap, coloured buttons on the bottom row ----
-const pageCount = () => (data && data.lyrics && data.lyrics.status === 'ok') ? data.lyrics.pages.length : 0;
+// ---- lookup mode ------------------------------------------------------------
+let lookupTimer = null;
+async function pollLookup() {
+  clearTimeout(lookupTimer);
+  if (mode !== 'lookup' || !lookup) return;
+  const mine = lookup;
+  try {
+    const res = await fetch('/api/lyrics?' + new URLSearchParams({ artist: mine.artist, song: mine.song }), { cache: 'no-store' });
+    const j = await res.json();
+    if (mine !== lookup) return;           // replaced by a newer search
+    mine.lyrics = j.error ? { status: 'error', pages: [] } : j.lyrics;
+  } catch (e) {
+    if (mine !== lookup) return;
+    mine.lyrics = { status: 'error', pages: [] };
+  }
+  if (mode === 'lookup') render();
+  if (mode === 'lookup' && mine === lookup && mine.lyrics.status === 'loading') lookupTimer = setTimeout(pollLookup, 1500);
+}
+
+function startLookup(artist, song) {
+  lastQuery = { artist, song };
+  mode = 'lookup';
+  lyricPage = 0;
+  lookup = { artist, song, lyrics: { status: 'loading', pages: [] } };
+  kb.blur();
+  try { history.replaceState(null, '', '?' + new URLSearchParams({ artiest: artist, nummer: song })); } catch (e) {}
+  render();
+  pollLookup();
+}
+
+function backToRadio() {
+  clearTimeout(lookupTimer);
+  mode = 'radio';
+  lookup = null;
+  lyricPage = 0;
+  try { history.replaceState(null, '', location.pathname); } catch (e) {}
+  render();
+  poll();
+}
+
+// ---- search form ------------------------------------------------------------
+function syncKb() { kb.value = form.field ? form.song : form.artist; kb.focus(); kb.select(); }
+function openForm() {
+  if (mode !== 'form') prevMode = mode;
+  mode = 'form';
+  form.artist = lastQuery.artist; form.song = lastQuery.song;
+  form.field = lastQuery.song ? 1 : 0;   // first time: start at the artist; afterwards at the song you probably retype
+  syncKb();
+  render();
+}
+function cancelForm() { kb.blur(); mode = prevMode; render(); }
+function switchField(i) { form.field = ((i % 2) + 2) % 2; syncKb(); render(); }
+function submitForm() {
+  const artist = form.artist.trim(), song = form.song.trim();
+  if (!song) { switchField(1); return; }   // a song title is required
+  startLookup(artist, song);
+}
+kb.addEventListener('input', () => {
+  form[form.field ? 'song' : 'artist'] = kb.value.slice(0, FIELD_MAX);
+  if (mode === 'form') render();
+});
+function formKey(e) {
+  if (e.key === 'Escape') cancelForm();
+  else if (e.key === 'Enter') { form.field === 0 ? switchField(1) : submitForm(); }
+  else if (e.key === 'Tab') switchField(form.field + (e.shiftKey ? -1 : 1));
+  else if (e.key === 'ArrowDown') switchField(form.field + 1);
+  else if (e.key === 'ArrowUp') switchField(form.field - 1);
+  else return;                              // letters, Backspace, paste: the input handles them
+  e.preventDefault();
+}
+
+// ---- navigation: keys, click/tap, coloured buttons ---------------------------
+const currentLyrics = () => mode === 'lookup' ? (lookup && lookup.lyrics) : (data && data.lyrics);
+const pageCount = () => { const ly = currentLyrics(); return ly && ly.status === 'ok' ? ly.pages.length : 0; };
 function go(target) {
   const n = pageCount();
   if (!n) return;
   lyricPage = Math.min(n - 1, Math.max(0, target));
-  render(data, tFetch);
+  render();
 }
 const actions = {
-  prev: () => go(lyricPage - 1),
-  next: () => go(lyricPage + 1),
-  first: () => go(0),
-  last: () => go(pageCount() - 1),
+  prev: () => go(lyricPage - 1), next: () => go(lyricPage + 1),
+  first: () => go(0), last: () => go(pageCount() - 1),
+  search: openForm, radio: backToRadio, cancel: cancelForm, submit: submitForm,
 };
 const KEYS = { ArrowRight: 'next', ArrowDown: 'next', PageDown: 'next', ' ': 'next', Enter: 'next',
                ArrowLeft: 'prev', ArrowUp: 'prev', PageUp: 'prev', Backspace: 'prev',
                Home: 'first', End: 'last' };
 addEventListener('keydown', e => {
   if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (mode === 'form') { formKey(e); return; }
+  const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  if (k === 's' || k === 'z' || k === '/') { e.preventDefault(); openForm(); return; }
+  if (mode === 'lookup' && (k === 'r' || k === 'Escape')) { e.preventDefault(); backToRadio(); return; }
   const a = KEYS[e.key];
   if (!a) return;
   e.preventDefault();
@@ -384,9 +540,14 @@ addEventListener('click', e => {
   const r = screenEl.getBoundingClientRect();
   const w = r.width || innerWidth, h = r.height || innerHeight;
   const col = Math.floor((e.clientX - r.left) / w * COLS);
-  const row = Math.floor((e.clientY - r.top) / h * 24);
-  if (row === 23 && col >= 0 && col < COLS) {            // bottom row: the four coloured buttons
-    actions[['prev', 'next', 'first', 'last'][Math.min(3, Math.floor(col / 10))]]();
+  const rw = Math.floor((e.clientY - r.top) / h * 24);
+  if (rw === 23 && col >= 0 && col < COLS) {               // bottom row: the four coloured buttons
+    const act = bottomButtons()[Math.min(3, Math.floor(col / 10))][3];
+    if (act) actions[act]();
+    return;
+  }
+  if (mode === 'form') {                                   // click a field to type in it
+    if (rw >= 3 && rw <= 4) switchField(0); else if (rw >= 6 && rw <= 7) switchField(1); else kb.focus();
     return;
   }
   (e.clientX < innerWidth / 2 ? actions.prev : actions.next)();   // left half = back, right half = forward
@@ -400,7 +561,17 @@ function wake() {
   idleTimer = setTimeout(() => document.body.classList.add('idle'), 3000);
 }
 addEventListener('mousemove', wake);
+addEventListener('resize', fit);
 wake();
+
+// ---- go ---------------------------------------------------------------------
+setInterval(poll, 3000);
+setInterval(render, 1000);   // clock + progress bar + cursor
+render();
+const qp = new URLSearchParams(location.search);
+const qSong = (qp.get('nummer') || qp.get('song') || '').trim();
+if (qSong) startLookup((qp.get('artiest') || qp.get('artist') || '').trim(), qSong);   // ?artiest=..&nummer=..
+else poll();
 </script>
 </body>
 </html>
@@ -416,16 +587,27 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _json(self, obj: dict, code: int = 200) -> None:
+        self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+
     def do_GET(self) -> None:
-        path = self.path.split("?")[0]
-        if path in ("/", "/index.html"):
+        url = urlparse(self.path)
+        if url.path in ("/", "/index.html"):
             self._send(200, HTML.encode("utf-8"), "text/html; charset=utf-8")
-        elif path == "/api/now":
+        elif url.path == "/api/now":
             try:
-                body = json.dumps(now_state(), ensure_ascii=False).encode("utf-8")
+                self._json(now_state())
             except Exception as e:
-                body = json.dumps({"error": f"Fout: {e}"}).encode("utf-8")
-            self._send(200, body, "application/json; charset=utf-8")
+                self._json({"error": f"Fout: {e}"})
+        elif url.path == "/api/lyrics":
+            q = parse_qs(url.query)
+            artist = q.get("artist", [""])[0].strip()[:MAX_FIELD]
+            song = q.get("song", [""])[0].strip()[:MAX_FIELD]
+            if not song:
+                self._json({"error": "Geen nummer opgegeven"}, 400)
+                return
+            self._json({"artist": artist, "song": song,
+                        "lyrics": lyrics_payload(lyrics_for({"artist": artist, "song": song}))})
         else:
             self._send(404, b"Not found", "text/plain")
 
@@ -435,7 +617,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--host", default="127.0.0.1", help="use 127.0.0.1 to keep it local-only")
+    ap.add_argument("--host", default="0.0.0.0", help="use 127.0.0.1 to keep it local-only")
     ap.add_argument("--port", type=int, default=8000)
     a = ap.parse_args()
     server = ThreadingHTTPServer((a.host, a.port), Handler)
